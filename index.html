@@ -1,0 +1,894 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <title>ROBOT WAVES</title>
+    <script>
+      // What the buttons on a phone do (touch.js says how): the game's default keys. `at` is from the bottom right corner.
+      window.touchControls = {
+        sprint: "ShiftLeft",
+        buttons: [
+          { label: "Fire", mouse: 0, at: [44, 10], up: [40, 8], size: 20, aim: true },
+          { label: "Aim", mouse: 2, at: [44, 33], up: [43, 31], toggle: true },
+          { label: "Jump", key: "Space", at: [8, 45], up: [8, 43] },
+          { label: "Use", key: "KeyE", at: [25, 45], up: [25, 43], aim: true },
+          { label: "Reload", key: "KeyR", at: [61, 33], up: [43, 48] },
+          { label: "Crouch", key: "KeyC", at: [67, 14], up: [60, 43], toggle: true },
+          { label: "◀", wheel: -100, at: [21, 63], up: [24, 61], size: 11 },
+          { label: "▶", wheel: 100, at: [8, 63], up: [9, 61], size: 11 },
+        ],
+        top: [
+          { label: "Base", key: "KeyF" },
+          { label: "Build", key: "KeyB" },
+          { label: "Bag", key: "Tab" },
+          { label: "Wave", key: "KeyN" },
+          { label: "Menu", key: "Escape" },
+        ],
+        more: [
+          { label: "Take", key: "KeyX" },
+          { label: "Turn", key: "KeyQ" },
+          { label: "Kick", key: "KeyH" },
+          { label: "Lamp", key: "KeyL" },
+        ],
+        menu: [{ label: "Back", key: "Escape" }],
+      };
+    </script>
+    <script>// Playing by touch: a stick at the bottom left to move, one at the bottom right to look (or drag anywhere on the right
+// half), and buttons round it. It presses the game's own keys and mouse, so the game needs no touch code of its own.
+//
+// The sticks show while the game holds the mouse (it asks for pointer lock, as on a desktop); the rest of the time a
+// finger works them as on any phone, and a button brings up the keyboard. What the buttons are is
+// `window.touchControls`, in index.html. The phone can be held either way up, and turned while playing. `?touch` turns
+// this on anywhere, `?touch=0` off.
+
+window.isTouch = (() => {
+  const asked = new URLSearchParams(location.search).get("touch");
+  if (asked !== null) return asked !== "0";
+  // (some phones and tablets say they have a finer pointer: a pen, or a page asked for as on a desktop. Only they can be turned)
+  return navigator.maxTouchPoints > 0 && (matchMedia("(pointer: coarse)").matches || "orientation" in window);
+})();
+
+if (window.isTouch) addEventListener("DOMContentLoaded", () => {
+  const setup = { move: ["KeyW", "KeyA", "KeyS", "KeyD"], sprint: null, sticks: true, look: 1100, drag: 1.8, height: 600, upright: null, buttons: [], top: [], more: [], menu: [], ...window.touchControls };
+  const canvas = document.getElementById("game"), stage = document.getElementById("stagebox");
+  document.documentElement.classList.add("touch");
+
+  // The game is laid out for a desktop's window: it gets one (`height` high; held upright, `upright` wide), shrunk to
+  // the phone, at one pixel to a pixel of that (a phone's own three to one is more than its graphics chip can fill).
+  Object.defineProperty(window, "devicePixelRatio", { get: () => 1, configurable: true });
+  delete ResizeObserverEntry.prototype.devicePixelContentBoxSize; // (so winit goes by the ratio above)
+  const fit = () => {
+    const w = innerWidth, h = innerHeight, k = w < h ? w / (setup.upright ?? setup.height) : h / setup.height;
+    Object.assign(stage.style, { width: `${Math.round(w / k)}px`, height: `${Math.round(h / k)}px`, transform: `scale(${k})` });
+  };
+  addEventListener("resize", fit);
+  fit();
+
+  // The game's keys and mouse.
+  const down = new Set();
+  const names = { Space: " ", Escape: "Escape", Tab: "Tab", Enter: "Enter", ShiftLeft: "Shift", ControlLeft: "Control", AltLeft: "Alt" };
+  const nameOf = (code) => names[code] ?? (code.startsWith("Key") ? code.slice(3).toLowerCase() : code.startsWith("Digit") ? code.slice(5) : code);
+  const key = (code, on, name = nameOf(code)) => {
+    if (on === down.has(code)) return;
+    on ? down.add(code) : down.delete(code);
+    canvas.dispatchEvent(new KeyboardEvent(on ? "keydown" : "keyup", { code, key: name, bubbles: true, cancelable: true }));
+  };
+  let at = { x: innerWidth / 2, y: innerHeight / 2 }, buttons = 0;
+  const pointer = (type, more = {}) => {
+    const init = { pointerId: 1, pointerType: "mouse", isPrimary: true, button: -1, buttons, clientX: at.x, clientY: at.y, bubbles: true, cancelable: true, ...more };
+    // (where it is on the canvas: the game reads a move off the list, and an event that's only in there is on nothing, so
+    // the browser takes no account of the canvas being shrunk)
+    const r = canvas.getBoundingClientRect(), k = r.width / canvas.offsetWidth;
+    const make = () => Object.defineProperties(new PointerEvent(type, init), { offsetX: { value: (at.x - r.x) / k }, offsetY: { value: (at.y - r.y) / k } });
+    if (type === "pointermove") init.coalescedEvents = [make()];
+    canvas.dispatchEvent(make());
+  };
+  const mouse = (button, on) => {
+    const bit = [1, 4, 2][button];
+    if (on === !!(buttons & bit)) return;
+    const others = buttons & ~bit;
+    buttons = on ? buttons | bit : others;
+    // (with another button already down, browsers say it as a move)
+    pointer(others ? "pointermove" : on ? "pointerdown" : "pointerup", { button });
+  };
+  let restX = 0, restY = 0;
+  const turn = (dx, dy) => {
+    restX += dx; restY += dy;
+    const x = Math.trunc(restX), y = Math.trunc(restY); // (movement is in whole pixels; keep what's left over)
+    restX -= x; restY -= y;
+    if (x || y) pointer("pointermove", { movementX: x, movementY: y });
+  };
+  const wheel = (dy) => canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: dy, clientX: at.x, clientY: at.y, bubbles: true, cancelable: true }));
+  const press = (b, on) => {
+    if (b.wheel) { if (on) wheel(b.wheel); }
+    else if (b.mouse !== undefined) mouse(b.mouse, on);
+    else key(b.key, on);
+  };
+
+  // Phones have no pointer lock: the game asking for it is how we know it's being played.
+  let playing = false;
+  const letGo = () => {
+    for (const code of [...down]) key(code, false);
+    for (const b of [0, 1, 2]) mouse(b, false);
+  };
+  const lock = (on) => {
+    if (playing === on) return;
+    playing = on;
+    letGo();
+    for (const reset of resets) reset();
+    pad.hidden = !on;
+    typing.hidden = menu.hidden = on;
+    document.dispatchEvent(new Event("pointerlockchange"));
+  };
+  Object.defineProperty(document, "pointerLockElement", { get: () => (playing ? canvas : null), configurable: true });
+  canvas.requestPointerLock = () => { lock(true); return Promise.resolve(); };
+  document.exitPointerLock = () => lock(false);
+
+  // The pad.
+  const pad = document.createElement("div");
+  pad.id = "pad";
+  pad.hidden = true;
+  document.body.append(pad);
+  const resets = [];
+  const make = (cls, parent = pad) => { const e = document.createElement("div"); e.className = cls; parent.append(e); return e; };
+  // Follows one finger from where it lands on `el`.
+  const follow = (el, does) => {
+    let id = null;
+    const stop = () => { if (id === null) return; id = null; does.end?.(); };
+    el.addEventListener("pointerdown", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      if (id !== null) return;
+      id = e.pointerId;
+      try { el.setPointerCapture(id); } catch {}
+      does.start(e);
+    });
+    el.addEventListener("pointermove", (e) => { e.stopPropagation(); if (e.pointerId === id) does.move?.(e); });
+    for (const t of ["pointerup", "pointercancel"]) el.addEventListener(t, (e) => { e.stopPropagation(); if (e.pointerId === id) stop(); });
+    resets.push(stop);
+  };
+  const stick = (side, zone, push) => {
+    const base = make(`stick ${side}`), knob = make("knob", base);
+    knob.innerHTML = side === "left"
+      ? '<svg viewBox="0 0 24 24"><path d="M12 2l4 5H8zM12 22l-4-5h8zM2 12l5-4v8zM22 12l-5 4V8z"/></svg>'
+      : '<svg viewBox="0 0 24 24"><path d="M12 5C6 5 2 12 2 12s4 7 10 7 10-7 10-7-4-7-10-7zm0 11a4 4 0 110-8 4 4 0 010 8z"/></svg>';
+    let from, size;
+    const show = (x, y) => { knob.style.transform = `translate(${x * size}px, ${y * size}px)`; };
+    follow(zone ?? base, {
+      start(e) {
+        base.style.transform = "";
+        const r = base.getBoundingClientRect();
+        size = r.width / 2;
+        from = { x: r.x + size, y: r.y + size };
+        if (Math.hypot(e.clientX - from.x, e.clientY - from.y) > size) {
+          // (landed beside it: it comes to the thumb)
+          base.style.transform = `translate(${e.clientX - from.x}px, ${e.clientY - from.y}px)`;
+          from = { x: e.clientX, y: e.clientY };
+        }
+        base.classList.add("held");
+        this.move(e);
+      },
+      move(e) {
+        let x = (e.clientX - from.x) / size, y = (e.clientY - from.y) / size;
+        const far = Math.hypot(x, y);
+        if (far > 1) { x /= far; y /= far; }
+        show(x, y);
+        push(x, y, far);
+      },
+      end() {
+        base.style.transform = "";
+        base.classList.remove("held");
+        show(0, 0);
+        push(0, 0, 0);
+      },
+    });
+    return base;
+  };
+
+  // (the zones first: the sticks and buttons lie over them)
+  const leftZone = make("zone left"), rightZone = make("zone right");
+  const last = new Map(); // (each finger's: two can drag at once)
+  const dragLook = {
+    start(e) { last.set(e.pointerId, { x: e.clientX, y: e.clientY }); },
+    move(e) {
+      const from = last.get(e.pointerId);
+      if (from) turn((e.clientX - from.x) * setup.drag, (e.clientY - from.y) * setup.drag);
+      this.start(e);
+    },
+  };
+  follow(rightZone, dragLook);
+  const [ahead, left, back, right] = setup.move;
+  // (`sticks: false`, for a game that has no use for them: a drag anywhere looks)
+  if (!setup.sticks) follow(leftZone, dragLook);
+  const leftStick = setup.sticks && stick("left", leftZone, (x, y, far) => {
+    const on = far > 0.25, n = Math.hypot(x, y) || 1;
+    key(ahead, on && y / n < -0.38);
+    key(back, on && y / n > 0.38);
+    key(left, on && x / n < -0.38);
+    key(right, on && x / n > 0.38);
+    if (setup.sprint) {
+      key(setup.sprint, far > 1.25 && y < -0.5);
+      leftStick.classList.toggle("sprint", far > 1.25 && y < -0.5);
+    }
+  });
+  let aim = { x: 0, y: 0 }, turning = false, before = 0;
+  const swing = (now) => {
+    if (!aim.x && !aim.y) { turning = false; return; }
+    const dt = Math.min((now - before) / 1000, 0.05), far = Math.hypot(aim.x, aim.y);
+    before = now;
+    // (gentle near the middle, for aiming; quick at the rim)
+    turn(aim.x * far * setup.look * dt, aim.y * far * setup.look * 0.6 * dt);
+    requestAnimationFrame(swing);
+  };
+  if (setup.sticks) stick("right", null, (x, y, far) => {
+    aim = far > 0.12 ? { x, y } : { x: 0, y: 0 };
+    if (!turning && (aim.x || aim.y)) { turning = true; before = performance.now(); requestAnimationFrame(swing); }
+  });
+
+  // Buttons: { label, key | mouse | wheel, at: [right, bottom] in vmin from the corner, up (the same, held upright), left (at is from that side), size, toggle, aim }.
+  const button = (b, parent) => {
+    const el = make("key", parent);
+    el.textContent = b.label;
+    if (b.at) {
+      el.classList.add(b.left ? "left" : "right");
+      const [x, y] = b.at, [ux, uy] = b.up ?? b.at;
+      for (const [name, v] of Object.entries({ x, y, ux, uy })) el.style.setProperty(`--${name}`, `${v}vmin`);
+    }
+    if (b.size) el.style.setProperty("--size", `${b.size}vmin`);
+    let on = false;
+    const set = (v) => { on = v; el.classList.toggle("held", v); press(b, v); };
+    follow(el, {
+      start(e) { dragLook.start(e); set(b.toggle ? !on : true); },
+      // (a finger on Fire can go on aiming)
+      move(e) { if (b.aim) dragLook.move(e); },
+      end() { if (!b.toggle) set(false); },
+    });
+    resets.push(() => { on = false; el.classList.remove("held"); });
+    return el;
+  };
+  let made = [];
+  const top = make("top");
+  // (`more`: a second row, for what's wanted less often; a button in the first brings it down)
+  const rest = make("top more");
+  const showRest = (on) => { rest.hidden = !on; };
+  showRest(false);
+  // (`menu`: while the game hasn't got the mouse, in a window of its own)
+  const menu = make("menu", document.body);
+  for (const b of setup.menu) button(b, menu);
+  window.setTouchButtons = ({ buttons = [], top: row = [], more = [] }) => {
+    for (const el of made) el.remove();
+    const all = () => [...pad.children, ...top.children, ...rest.children], had = new Set(all());
+    for (const b of buttons) button(b, pad);
+    for (const b of row) button(b, top);
+    for (const b of more) button(b, rest);
+    if (more.length) follow(Object.assign(make("key", top), { textContent: "More" }), { start() { showRest(rest.hidden); } });
+    made = all().filter((e) => !had.has(e));
+  };
+  window.setTouchButtons(setup);
+
+  // In the menus a finger does what it does on any phone: a tap presses, a drag scrolls the list it's on, or drags what
+  // doesn't scroll (a slider, a map), two fingers zoom, and a finger that rests a moment picks up what's under it. The
+  // game still sees a mouse; it says what's under the finger when one lands (fingers.rs), and where to press for the
+  // nearest button.
+  const SLOP = 8, REACH = 18, REST = 400, PAIR = 250; // (pixels of the phone's; and ms)
+  const fingers = new Map();
+  let line = []; // (touches, the oldest first: a quick tap waits for the last one's click to be over)
+  let glide = 0;
+  // The whole screen, from the first touch (iPhones only do that for a page added to the home screen). Not until the
+  // game's had the tap: all of a menu moves with it.
+  let wanted = false, touched = false;
+  const lifted = () => {
+    if (touched) return;
+    wanted = touched = true;
+    if (!line.length) fill();
+  };
+  const fill = () => {
+    if (!wanted) return;
+    wanted = false;
+    document.documentElement.requestFullscreen?.({ navigationUI: "hide" }).catch(() => {});
+  };
+  const place = () => { const r = canvas.getBoundingClientRect(); return { x: r.x, y: r.y, k: r.width / canvas.offsetWidth }; };
+  // (the game takes a frame to see each step)
+  const frames = (n, then) => requestAnimationFrame(() => (n > 1 ? frames(n - 1, then) : then()));
+  const point = (to) => {
+    const { k } = place(), movementX = Math.round((to.x - at.x) / k), movementY = Math.round((to.y - at.y) / k);
+    at = { x: to.x, y: to.y };
+    pointer("pointermove", { movementX, movementY });
+  };
+  const begin = () => {
+    const t = line[0];
+    if (!t) return;
+    at = t.from;
+    pointer("pointerover");
+    pointer("pointermove");
+    t.rest = setTimeout(() => { t.rested = true; decide(t); }, REST);
+  };
+  const over = (t) => {
+    clearTimeout(t.rest);
+    if (line[0] !== t) return;
+    line.shift();
+    line.length ? begin() : fill();
+  };
+  window.askedFinger = () => {
+    const t = line[0];
+    if (!t || t.on) return [];
+    const { x, y, k } = place();
+    return [(t.from.x - x) / k, (t.from.y - y) / k, REACH / k];
+  };
+  window.fingerOn = (slides, along, unit, px, py) => {
+    const t = line[0], { x, y, k } = place();
+    if (!t || t.on) return;
+    t.on = { slides, along, unit: unit / k, x: x + px * k, y: y + py * k };
+    decide(t);
+  };
+  const decide = (t) => {
+    if (line[0] !== t || !t.on || t.does) return;
+    const dx = Math.abs(t.now.x - t.from.x), dy = Math.abs(t.now.y - t.from.y), moved = Math.hypot(dx, dy) > SLOP;
+    if (t.pair && !t.on.along) {
+      t.does = "zoom";
+      if (t.gone) leave(t);
+    }
+    else if (moved && t.on.along && !(t.on.slides && (dx > dy) === (t.on.along === "y"))) {
+      t.does = "scroll";
+      t.seen = t.from;
+      scroll(t);
+      if (t.gone) leave(t);
+    } else if (moved || t.rested || t.gone) {
+      if (t.stopped && !moved) return t.gone && over(t); // (it only stopped a list that was gliding)
+      hold(t);
+    }
+  };
+  // (a finger's never quite still: that isn't a drag yet)
+  const follows = (t) => {
+    t.drags ||= Math.hypot(t.now.x - t.from.x, t.now.y - t.from.y) > SLOP;
+    if (t.drags) point(t.now);
+  };
+  const hold = (t) => {
+    t.does = "hold";
+    const mine = (then) => () => { if (line[0] === t) then(); };
+    const press = mine(() => {
+      mouse(0, true);
+      frames(2, mine(() => {
+        t.held = true;
+        follows(t);
+        if (t.gone) leave(t);
+      }));
+    });
+    // (it's seen the mouse where the finger is; anywhere else, it has to first)
+    if (Math.hypot(t.on.x - at.x, t.on.y - at.y) < 0.5) return press();
+    point(t.on);
+    frames(2, press);
+  };
+  const scroll = (t) => {
+    const { x, y, time } = t.now, by = t.on.along === "y" ? y - t.seen.y : x - t.seen.x;
+    wheel(-by * t.on.unit);
+    const dt = time - t.seen.time;
+    if (dt > 0) t.speed = t.speed * 0.4 + (by / dt) * 0.6;
+    t.seen = t.now;
+  };
+  const leave = (t) => {
+    if (t.does === "hold") {
+      if (!t.held) return; // (it lets go once the game has seen the press)
+      frames(1, () => { if (line[0] === t) { mouse(0, false); frames(1, () => over(t)); } });
+      return;
+    }
+    if (t.does === "scroll" && performance.now() - t.now.time < 60) {
+      let speed = t.speed, before = performance.now();
+      const on = (now) => {
+        const dt = Math.max(0, now - before);
+        before = now;
+        wheel(-speed * dt * t.on.unit);
+        speed *= Math.exp(-dt / 325);
+        glide = Math.abs(speed) > 0.03 ? requestAnimationFrame(on) : 0;
+      };
+      glide = requestAnimationFrame(on);
+    }
+    over(t);
+  };
+  const zoom = (t) => {
+    const [a, b] = t.pair.map((id) => fingers.get(id)), apart = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    t.apart ??= apart;
+    point({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+    if (Math.abs(Math.log(apart / t.apart)) < 0.12) return;
+    wheel(apart > t.apart ? -40 : 40);
+    t.apart = apart;
+  };
+  // Forgets a touch, without a click: what it held is let go of elsewhere.
+  const drop = (t, now) => {
+    clearTimeout(t.rest);
+    t.gone = true;
+    const first = line[0] === t;
+    line = line.filter((other) => other !== t);
+    if (!first) return;
+    if (buttons) { point(now); mouse(0, false); }
+    begin();
+  };
+  const finger = (e) => {
+    if (!e.isTrusted || e.pointerType === "mouse") return;
+    e.stopImmediatePropagation();
+    e.preventDefault();
+    if (playing) return;
+    const id = e.pointerId, now = { x: e.clientX, y: e.clientY, time: performance.now() };
+    const t = line.find((t) => !t.gone && (t.id === id || t.pair?.includes(id)));
+    if (e.type === "pointerdown") {
+      // (the first finger down: whatever the phone never said the end of is over)
+      if (e.isPrimary) {
+        fingers.clear();
+        for (const t of [...line]) if (!t.gone || now.time - t.now.time > 3000) drop(t, now);
+      }
+      fingers.set(id, now);
+      const first = line.find((t) => !t.gone);
+      if (first && !first.pair && !first.does && now.time - first.from.time < PAIR) {
+        first.pair = [first.id, id];
+        decide(first);
+        return;
+      }
+      const busy = first && (first.pair || first.does === "scroll" || Math.hypot(first.now.x - first.from.x, first.now.y - first.from.y) > SLOP);
+      if (busy) return;
+      // (one that just rests there, a palm or the hand that holds the phone, makes way for it)
+      if (first) drop(first, now);
+      cancelAnimationFrame(glide);
+      line.push({ id, from: now, now, speed: 0, stopped: !!glide });
+      glide = 0;
+      if (line.length === 1) begin();
+    } else if (e.type === "pointermove" && fingers.has(id)) {
+      fingers.set(id, now);
+      if (!t) return;
+      if (t.does === "zoom") return zoom(t);
+      if (t.id !== id) return;
+      t.now = now;
+      if (!t.does) decide(t);
+      else if (t.does === "scroll") scroll(t);
+      else if (t.held) follows(t);
+    } else if (e.type === "pointerup" || e.type === "pointercancel") {
+      fingers.delete(id);
+      if (!t || (t.id !== id && t.does !== "zoom")) return;
+      t.gone = true;
+      t.does ? leave(t) : decide(t);
+    }
+  };
+  resets.push(() => {
+    for (const t of line) clearTimeout(t.rest);
+    cancelAnimationFrame(glide);
+    glide = 0;
+    line = [];
+    fingers.clear();
+    fill();
+  });
+  for (const t of ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerover", "pointerout"]) stage.addEventListener(t, finger, { capture: true });
+
+  // Typing (a name, a join code): a real text field somewhere brings the phone's keyboard up; what it gets goes on.
+  const typing = document.createElement("button"), field = document.createElement("input");
+  typing.id = "typing";
+  typing.textContent = "⌨";
+  typing.setAttribute("aria-label", "Keyboard");
+  Object.assign(field, { id: "typed", autocomplete: "off", autocapitalize: "off", spellcheck: false, value: " " });
+  document.body.append(typing, field);
+  typing.addEventListener("click", () => field.focus());
+  const tap = (code, name) => { key(code, true, name); setTimeout(() => key(code, false, name), 40); };
+  field.addEventListener("input", () => {
+    const text = field.value;
+    if (!text) tap("Backspace", "Backspace");
+    [...text.slice(1)].forEach((c, i) => setTimeout(() => {
+      tap(/[a-z]/i.test(c) ? `Key${c.toUpperCase()}` : /\d/.test(c) ? `Digit${c}` : c === " " ? "Space" : "Unidentified", c);
+    }, i * 60));
+    field.value = " "; // (something for backspace to take)
+  });
+  field.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") { tap("Enter", "Enter"); field.blur(); } });
+
+  addEventListener("pointerup", (e) => { if (e.isTrusted) lifted(); }, { capture: true });
+  navigator.wakeLock?.request("screen").catch(() => {});
+});
+</script>
+    <script>// The game's files (`files.gz.bin`, see crates/webassets), fetched beside the game itself from the moment the page opens,
+// and the loading screen they share, which stays up until the game has something to show.
+{
+  const parts = { game: { have: 0, all: 0 }, files: { have: 0, all: 0 } };
+  const show = (stage) => {
+    const label = document.getElementById("stage"), bar = document.querySelector("#bar div");
+    if (!label) return;
+    label.parentElement.classList.toggle("busy", !!stage);
+    const { game, files } = parts, known = game.all && files.all;
+    // (a compressed game only says its compressed size: then it is as good as here when that much is)
+    const share = known ? (Math.min(game.have, game.all) + files.have) / (game.all + files.all) : 0;
+    bar.style.width = `${100 * share}%`;
+    label.textContent = stage ?? `Downloading… ${Math.round((game.have + files.have) / 1048576)} MB`;
+  };
+  window.loadingGame = (have, all) => { parts.game = { have, all: all || have }; show(); };
+  window.loadingStage = show;
+  const fetched = (async () => {
+    const answer = await fetch("files.gz.bin");
+    if (!answer.ok) throw new Error(`files.gz.bin: ${answer.status}`);
+    const reader = answer.body.pipeThrough(new DecompressionStream("gzip")).getReader(), chunks = [];
+    let have = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      // (its first line is how much there is)
+      if (!chunks.length) parts.files.all = parseInt(new TextDecoder().decode(value.subarray(0, 16)));
+      chunks.push(value);
+      parts.files.have = have += value.length;
+      show();
+    }
+    const all = new Uint8Array(have);
+    let at = 0;
+    for (const c of chunks) { all.set(c, at); at += c.length; }
+    return all;
+  })();
+  fetched.catch(() => {}); // (the game asks, and says so)
+  window.gamePack = () => fetched;
+  window.gameReady = true; // (the game says when: pipelines.js)
+  window.gameUp = () => { document.getElementById("loading")?.remove(); fetched.then(comeAlong); };
+
+  // The pictures and sounds the pack only lists come down by themselves once the menu is there, a few at a time: they
+  // are at hand when the game asks, and somebody playing alone doesn't need the page's server any more.
+  const here = new Map(), native = window.fetch.bind(window);
+  // (a public web host, asked for this many files at once, turns a few away for a moment: 429 and 503)
+  const ask = async (what, how) => {
+    for (let wait = 500; ; wait *= 2) {
+      const answer = await native(what, how);
+      if (![429, 503].includes(answer.status) || wait > 8000) return answer;
+      await new Promise((done) => setTimeout(done, wait));
+    }
+  };
+  const get = async (url) => {
+    const answer = await ask(url);
+    if (!answer.ok) throw new Error(`${url}: ${answer.status}`);
+    return answer.blob();
+  };
+  window.fetch = async (what, how) => {
+    const url = new URL(what.url ?? what, location.href).href;
+    const blob = await here.get(url)?.catch(() => null);
+    return blob ? new Response(blob) : ask(what, how);
+  };
+  let coming = false;
+  const comeAlong = async (all) => {
+    if (coming || navigator.connection?.saveData) return;
+    coming = true;
+    const list = new TextDecoder().decode(all.subarray(0, 1 << 20)).split("\n\n", 1)[0].split("\n").slice(1);
+    const singles = list.filter((line) => line && !line.includes("\t"));
+    const some = async () => {
+      for (let path; (path = singles.pop()); ) {
+        const url = new URL(`assets/${path}`, location.href).href, blob = get(url);
+        here.set(url, blob);
+        await blob.catch(() => here.delete(url));
+      }
+    };
+    await Promise.all([some(), some(), some(), some()]);
+    window.allHere = true;
+  };
+}
+</script>
+    <script>// The graphics card's programs, made beside the game as on a desktop. The game asks for each of them there and then,
+// which holds the whole page up while the browser makes it (seconds, the first time a page is opened). Here it gets a
+// stand-in, and what would be drawn with one isn't till it's made. `pipelinesWaiting()` is how many aren't yet: the
+// loading screen waits for them.
+if (window.GPUDevice) {
+  const made = Symbol("made");
+  let waiting = 0;
+  window.pipelinesWaiting = () => waiting;
+
+  const off = Symbol("off");
+  const later = (make, makeAsync, pass, uses) => {
+    const native = GPUDevice.prototype[make];
+    GPUDevice.prototype[make] = function (asked) {
+      const device = this;
+      const standIn = {
+        label: asked.label,
+        [made]: null,
+        getBindGroupLayout(k) { return (this[made] ??= native.call(device, asked)).getBindGroupLayout(k); },
+      };
+      waiting++;
+      device[makeAsync](asked).then(
+        (pipeline) => { standIn[made] ??= pipeline; },
+        (e) => console.error("a pipeline wasn't made:", asked.label, e.message),
+      ).finally(() => {
+        // (the first ones draw the game's own loading screen: the page's goes, unless the game says when itself)
+        if (--waiting === 0 && !window.gameReady) document.getElementById("loading")?.remove();
+      });
+      return standIn;
+    };
+    const set = pass.setPipeline;
+    pass.setPipeline = function (standIn) {
+      const pipeline = standIn[made];
+      this[off] = !pipeline;
+      if (pipeline) set.call(this, pipeline);
+    };
+    for (const name of uses) {
+      const use = pass[name];
+      if (use) pass[name] = function (...args) { if (!this[off]) use.apply(this, args); };
+    }
+  };
+  later("createRenderPipeline", "createRenderPipelineAsync", GPURenderPassEncoder.prototype,
+    ["draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect", "multiDrawIndirect", "multiDrawIndexedIndirect"]);
+  // (all of Bevy's compute work is done every frame, so what's skipped at first is made up)
+  later("createComputePipeline", "createComputePipelineAsync", GPUComputePassEncoder.prototype,
+    ["dispatchWorkgroups", "dispatchWorkgroupsIndirect"]);
+}
+</script>
+    <!-- (before the game: the game asks for frames and sound as soon as it starts) -->
+    <script>// What a browser does differently from a desktop, put right for the game before it starts.
+
+// Something the player has to know, over everything.
+window.trouble = (title, text) => {
+  const box = document.getElementById("trouble");
+  if (!box.hidden) return; // (the first thing that went wrong is the one to tell)
+  box.querySelector("h1").textContent = title;
+  box.querySelector("p").textContent = text;
+  box.hidden = false;
+  document.exitPointerLock?.();
+};
+addEventListener("error", (e) => {
+  // (a Rust panic ends in this; what it said is in the console)
+  if (e.error instanceof WebAssembly.RuntimeError) window.trouble("The game crashed", "The browser's console (F12) says why. Reload to carry on from the last save.");
+});
+
+// The game keeps running while its tab is hidden or covered: a host going to another window would freeze everybody's
+// game otherwise. Browsers stop animation frames there, so a worker's timer, which they don't slow down, stands in.
+{
+  const native = window.requestAnimationFrame.bind(window);
+  let waiting = new Map(), next = 1, asked = false;
+  const frame = (now) => {
+    const now_waiting = waiting;
+    waiting = new Map();
+    for (const callback of now_waiting.values()) {
+      try { callback(now); } catch (e) { reportError(e); }
+    }
+  };
+  window.requestAnimationFrame = (callback) => {
+    waiting.set(next, callback);
+    if (!asked) {
+      asked = true;
+      native((now) => { asked = false; frame(now); });
+    }
+    return next++;
+  };
+  window.cancelAnimationFrame = (id) => { waiting.delete(id); };
+  const timer = new Worker(URL.createObjectURL(new Blob(["let t, asked; const beat = () => { if (!asked) { asked = true; postMessage(0); } }; onmessage = (e) => { asked = false; if (e.data === 1) return; clearInterval(t); if (e.data) t = setInterval(beat, 1000 / 60); }"])));
+  // (one beat at a time: a page slower than them would hear nothing else, not even who joins)
+  timer.onmessage = () => { if (document.hidden) frame(performance.now()); timer.postMessage(1); };
+  const hidden = () => {
+    timer.postMessage(document.hidden);
+    // (closing the page hides it first: one more frame, for the game to save in)
+    if (document.hidden) frame(performance.now());
+  };
+  document.addEventListener("visibilitychange", hidden);
+  // (reloaded or left: not every browser hides it for that)
+  addEventListener("pagehide", () => { if (!document.hidden) { window.leaving = true; frame(performance.now()); } });
+  addEventListener("pageshow", () => { window.leaving = false; });
+  hidden();
+}
+
+// Browsers keep sound off until the player does something.
+{
+  const contexts = new Set(), Native = window.AudioContext;
+  window.AudioContext = class extends Native {
+    constructor(...args) { super(...args); contexts.add(this); }
+  };
+  for (const kind of ["pointerdown", "keydown"]) {
+    addEventListener(kind, () => { for (const c of contexts) if (c.state === "suspended") c.resume(); }, { capture: true });
+  }
+}
+
+// Keys the browser would take: F5, F11 and F12 are left to it. Ctrl+W can't be taken, so closing asks first while
+// playing (in full screen, where browsers allow it, the game gets those keys too).
+{
+  const keep = new Set(["F5", "F11", "F12"]);
+  addEventListener("keydown", (e) => {
+    if (!e.isTrusted || e.target instanceof HTMLInputElement || keep.has(e.code) || e.metaKey) return;
+    if (e.ctrlKey && ["KeyC", "KeyV", "KeyR", "KeyT", "KeyN", "KeyW"].includes(e.code) && !document.pointerLockElement) return;
+    e.preventDefault();
+  });
+  // (the game listens on its canvas, so it has to have the focus to hear a key)
+  addEventListener("DOMContentLoaded", () => document.getElementById("game").focus());
+  addEventListener("contextmenu", (e) => e.preventDefault());
+  addEventListener("beforeunload", (e) => { if (document.pointerLockElement) e.preventDefault(); });
+  document.addEventListener("fullscreenchange", () => {
+    if (document.fullscreenElement) navigator.keyboard?.lock?.().catch(() => {});
+    else navigator.keyboard?.unlock?.();
+  });
+}
+
+// Holding the mouse. Browsers only give it on a click, and take it back on Esc without telling the page about the key:
+// a game that asks at another moment gets it at the next click, and Esc reaches it as the key it is.
+if (!window.isTouch) addEventListener("DOMContentLoaded", () => {
+  const canvas = document.getElementById("game");
+  const native = canvas.requestPointerLock?.bind(canvas), exit = document.exitPointerLock?.bind(document);
+  if (!native) return;
+  let wanted = false;
+  const ask = async () => {
+    try { await native({ unadjustedMovement: true }); } // (raw: no acceleration)
+    catch (e) { if (e?.name === "NotSupportedError") await Promise.resolve(native()).catch(() => {}); }
+    if (!wanted && document.pointerLockElement) exit();
+  };
+  canvas.requestPointerLock = () => { wanted = true; if (!document.pointerLockElement) ask(); return Promise.resolve(); };
+  document.exitPointerLock = () => { wanted = false; exit(); };
+  canvas.addEventListener("pointerdown", () => { if (wanted && !document.pointerLockElement) ask(); });
+  document.addEventListener("pointerlockchange", () => {
+    if (document.pointerLockElement || !wanted || document.hidden || !document.hasFocus()) return;
+    for (const type of ["keydown", "keyup"]) {
+      setTimeout(() => canvas.dispatchEvent(new KeyboardEvent(type, { code: "Escape", key: "Escape", bubbles: true, cancelable: true })), type === "keyup" ? 50 : 0);
+    }
+  });
+});
+
+addEventListener("DOMContentLoaded", async () => {
+  if (!window.isSecureContext) return window.trouble("This page needs HTTPS", "Browsers only allow WebGPU on localhost or over HTTPS. Open the game's https:// address.");
+  const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
+  if (!adapter) window.trouble("This browser can't draw the game", "It needs WebGPU: a current Chrome or Edge with hardware acceleration on (check chrome://gpu).");
+});
+
+// The engine asks what the graphics card can do for every single thing it draws, dozens of numbers each time: they are
+// read from the browser once, and kept.
+if (window.GPUAdapter) {
+  const native = GPUAdapter.prototype.requestDevice;
+  GPUAdapter.prototype.requestDevice = async function (...args) {
+    const device = await native.apply(this, args), limits = {};
+    for (const name in device.limits) limits[name] = device.limits[name];
+    Object.defineProperty(device, "limits", { value: limits });
+    return device;
+  };
+}
+</script>
+    
+<script type="module">
+async function __trunkInitializer(init, source, sourceSize, initializer, initWithObject, compressAlgorithm) {
+  if (initializer === undefined) {
+    return await init(initWithObject ? { module_or_path: source } : source);
+  }
+
+  const {
+    onStart, onProgress, onComplete, onSuccess, onFailure
+  } = initializer;
+
+  onStart?.();
+
+  const response = fetch(source)
+      .then((response) => {
+        const headers = response.headers;
+        const status = response.status;
+        const statusText = response.statusText;
+
+        const total = sourceSize;
+        let current = 0;
+
+        let reader = undefined;
+        if (compressAlgorithm) {
+          reader = response.body.pipeThrough(new DecompressionStream(compressAlgorithm)).getReader();
+        } else {
+          reader = response.body.getReader();
+        }
+
+        const stream = new ReadableStream({
+          start(controller) {
+            function push() {
+              reader.read().then(({done, value}) => {
+                if (done) {
+                  // With compression, `current` counts decompressed bytes and is not comparable to `total`.
+                  // Without it, a stream which ended early must not be reported as complete.
+                  if (compressAlgorithm || current >= total) {
+                    onProgress?.({current: total, total});
+                  }
+                  controller.close();
+                  return;
+                }
+
+                current += value.byteLength;
+                onProgress?.({current, total});
+                controller.enqueue(value);
+                push();
+              }, (error) => controller.error(error));
+            }
+
+            push();
+          },
+        });
+
+        return {
+          stream, init: {
+            headers, status, statusText
+          }
+        };
+      })
+      .then(({stream, init}) =>
+          new Response(stream, init),
+      );
+
+  return init(initWithObject ? { module_or_path: response } : response)
+      .then((value) => {
+        onComplete?.();
+        onSuccess?.(value);
+        return value;
+      }, (reason) => {
+        onComplete?.();
+        onFailure?.(reason);
+        return reason;
+      });
+}
+
+
+import init, * as bindings from './robot_waves-7865070496568221.js';
+import initializer from './loading-2dbcd3807ca6d53d.mjs';
+
+window.wasmBindings = bindings;
+
+let wasm;
+try {
+    wasm = await __trunkInitializer(init, './robot_waves-8417af812e5bd505_bg.wasm', 98187243, initializer(), true, 'gzip');
+} catch (error) {
+    dispatchEvent(new CustomEvent("TrunkApplicationStartupFailed", {detail: {error}}));
+    throw error;
+}
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><circle cx='4' cy='4' r='4' fill='%23e8b04a'/></svg>" />
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #14181d; }
+      #game { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+      #loading, #trouble {
+        position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 16px; padding: 24px;
+        color: #d5dbe1; background: #14181d; font: 16px/1.5 system-ui, sans-serif; text-align: center;
+      }
+      #loading h1, #trouble h1 { margin: 0; font-size: 28px; letter-spacing: 0.06em; }
+      #bar { width: min(320px, 70vw); height: 6px; border-radius: 3px; background: #2a323b; overflow: hidden; }
+      #bar div { width: 0; height: 100%; background: #e8b04a; }
+      /* (how long the rest takes nobody knows, and the page can't move anything itself meanwhile: the browser does this) */
+      .busy #bar div { width: 40% !important; animation: busy 1.4s ease-in-out infinite alternate; }
+      @keyframes busy { from { transform: translateX(0); } to { transform: translateX(150%); } }
+      #trouble p { max-width: 52ch; margin: 0; }
+      #trouble button { font: inherit; padding: 8px 20px; border: 0; border-radius: 6px; background: #e8b04a; color: #14181d; cursor: pointer; }
+      #stagebox { width: 100%; height: 100%; transform-origin: 0 0; }
+      .touch, .touch body { touch-action: none; overscroll-behavior: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+      #pad { position: fixed; inset: 0; pointer-events: none; font: 600 3.2vmin system-ui, sans-serif; color: #fff; }
+      #pad > *, #pad .key { pointer-events: auto; touch-action: none; }
+      #pad .zone { position: absolute; top: 0; bottom: 0; width: 50%; }
+      #pad .zone.left { left: 0; top: 30%; width: 42%; }
+      #pad .zone.right { right: 0; width: 58%; }
+      #pad .stick { position: absolute; bottom: calc(8vmin + env(safe-area-inset-bottom)); width: 32vmin; height: 32vmin; border-radius: 50%; background: #0004; border: 0.5vmin solid #fff6; box-sizing: border-box; }
+      #pad .stick.left { left: calc(8vmin + env(safe-area-inset-left)); pointer-events: none; }
+      #pad .stick.right { right: calc(8vmin + env(safe-area-inset-right)); }
+      #pad .stick.sprint { border-color: #e8b04a; }
+      #pad .knob { position: absolute; inset: 27%; display: grid; place-items: center; border-radius: 50%; background: #fff5; pointer-events: none; }
+      #pad .stick.held .knob { background: #fff9; }
+      #pad .knob svg { width: 55%; fill: #14181dcc; }
+      #pad .key { --size: 14vmin; position: absolute; display: grid; place-items: center; box-sizing: border-box; width: var(--size); height: var(--size); border-radius: 50%; background: #0005; border: 0.4vmin solid #fff6; text-align: center; line-height: 1; text-shadow: 0 0 3px #000; }
+      #pad .key.left { left: calc(var(--x) + env(safe-area-inset-left)); }
+      #pad .key.right { right: calc(var(--x) + env(safe-area-inset-right)); }
+      #pad .key.left, #pad .key.right { bottom: calc(var(--y) + env(safe-area-inset-bottom)); }
+      #pad .key.held { background: #e8b04aaa; }
+      #pad .top { position: absolute; right: calc(3vmin + env(safe-area-inset-right)); top: calc(3vmin + env(safe-area-inset-top)); display: flex; gap: 2.5vmin; }
+      #pad .top.more { top: calc(16vmin + env(safe-area-inset-top)); flex-wrap: wrap; justify-content: flex-end; max-width: 56vw; }
+      #pad .top.more[hidden] { display: none; }
+      #pad .top .key { position: static; width: auto; height: 10vmin; min-width: 13vmin; padding: 0 2.5vmin; border-radius: 2.5vmin; }
+      .menu { position: fixed; right: calc(60px + env(safe-area-inset-right)); bottom: calc(8px + env(safe-area-inset-bottom)); display: flex; gap: 8px; touch-action: none; }
+      .menu .key { display: grid; place-items: center; height: 44px; padding: 0 16px; border-radius: 10px; background: #0007; color: #fff; font: 600 16px system-ui, sans-serif; }
+      .menu .key.held { background: #e8b04aaa; }
+      #typing { position: fixed; right: calc(8px + env(safe-area-inset-right)); bottom: calc(8px + env(safe-area-inset-bottom)); width: 44px; height: 44px; border: 0; border-radius: 10px; background: #0007; color: #fff; font-size: 22px; }
+      #typed { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; font-size: 16px; border: 0; padding: 0; }
+      /* Held upright: the sticks a little further apart, all of it over the game's own row at the bottom (`--lift`), the
+         buttons at their `up`, and the rows at the top under what the game has there. */
+      @media (orientation: portrait) {
+        #pad { --lift: 26vmin; }
+        #pad .stick { bottom: calc(8vmin + var(--lift) + env(safe-area-inset-bottom)); }
+        #pad .stick.left { left: 5vmin; }
+        #pad .stick.right { right: 5vmin; }
+        #pad .key.left { left: var(--ux); }
+        #pad .key.right { right: var(--ux); }
+        #pad .key.left, #pad .key.right { bottom: calc(var(--uy) + var(--lift) + env(safe-area-inset-bottom)); }
+        #pad .top { right: 3vmin; top: calc(32vmin + env(safe-area-inset-top)); }
+        #pad .top.more { top: calc(45vmin + env(safe-area-inset-top)); max-width: 94vw; }
+      }
+      [hidden] { display: none !important; }
+    </style>
+  <link rel="modulepreload" href="./robot_waves-7865070496568221.js" crossorigin="anonymous" integrity="sha384-2EVwEW5DoTtmKWQ2w9tqfe8rygWq9OIE/RCv+iUvsmUnhDW4K/UVQTpbWeZ6KqSY"><link rel="modulepreload" href="./snippets/webrtc_link-b7ecd702641bbf34/src/rtc.js" crossorigin="anonymous" integrity="sha384-vr75kM/hu6rhv4MZv4vKduy0T8VFjb8lgBLOjl++HJhyAWC3HF+dxTFXUJBz7R1t"><link rel="modulepreload" href="./loading-2dbcd3807ca6d53d.mjs" crossorigin="anonymous" integrity="sha384-iKCXVNa09oUr9ewHCY2RhuhK5X2qdpzc+779Y2n0sIo0kp9T9PGN1zE4g9iZSUo9"><link rel="preload" href="./robot_waves-8417af812e5bd505_bg.wasm" crossorigin="anonymous" integrity="sha384-3/WiX90zL6kNATxohag7c235ZIN4ZiUsNgO/JOXLIXDbVHVSpaV/FM0yyNJmR/uy" as="fetch" type="application/wasm"></head>
+  <body>
+    <div id="stagebox"><canvas id="game" tabindex="0"></canvas></div>
+    <div id="loading"><h1>ROBOT WAVES</h1><div id="bar"><div></div></div><div id="stage">Downloading…</div></div>
+    <div id="trouble" role="alert" hidden><h1></h1><p></p><button onclick="location.reload()">Reload</button></div>
+  </body>
+</html>
